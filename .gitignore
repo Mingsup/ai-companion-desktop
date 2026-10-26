@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.data/
+dist/
+build/
+workspace/
+*.db
+*.db-*
+*.log
+*.jsonl
+settings.json
