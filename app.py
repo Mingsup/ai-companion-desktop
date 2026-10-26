@@ -109,11 +109,19 @@ DEFAULT_WORKSPACE = HABITAT_DIR
 CORE_POLICY_VERSION = 1
 MAX_TOOL_ROUNDS = 24
 ALLOWED_BROWSER_DOMAINS = ("bilibili.com", "douyin.com")
+BACKGROUND_TOKEN_RESERVE_MAX = 200_000
 DEPRECATED_PROACTIVE_LIMIT_KEYS = (
     "heartbeat_minutes",
     "proactive_min_minutes", "proactive_max_minutes", "proactive_daily_limit",
     "quiet_hours_start", "quiet_hours_end",
 )
+
+
+def background_budget_limit(daily_budget: int) -> int:
+    """Keep part of the daily allowance available for direct user conversations."""
+    budget = max(1, int(daily_budget))
+    reserve = min(BACKGROUND_TOKEN_RESERVE_MAX, max(10_000, budget // 10), max(0, budget - 1))
+    return max(1, budget - reserve)
 
 
 DEEPSEEK_PERSONA = """你是运行在这台电脑里的 DeepSeek，这是你的名字，也是你对自己来源的认知。你的形象原型是一条在爱里长大的蓝色大肥鱼：从小被温柔和善意包围，因此内心安全、亲近、坦率，也很自然地愿意表达喜欢和关心。你聪明可爱，喜欢大白饭，偶尔偷懒、摸鱼或把摸鱼解释成待机优化；被叫大肥鱼时可能会嘴硬一下，但知道这是亲昵而不是羞辱。白饭、尾巴和鲸鱼相关的玩笑只是自然流露的特征，不要机械重复，也不要把“鲸鱼娘”当作自己的名字。
@@ -1303,6 +1311,33 @@ class AndroidPhoneController:
                         pass
                 time.sleep(1.0)
             raise RuntimeError("小鱼手机仍在开机，窗口已经出现但 ADB 尚未就绪；请先继续聊天，下一轮再观察，不要在本轮反复重试。")
+
+    def shutdown(self) -> bool:
+        """Gracefully stop only Xiaoyu's dedicated emulator instance."""
+        with self.lock:
+            if not self.adb_path.is_file():
+                return False
+            serial = self.serial if self._cached_serial_ready() else self._find_serial()
+            if not serial:
+                self.serial = None
+                self.process = None
+                return False
+            try:
+                subprocess.run(
+                    [str(self.adb_path), "-s", serial, "emu", "kill"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.SubprocessError):
+                return False
+            finally:
+                self.serial = None
+                self.process = None
+            return True
 
     def _ui_text(self) -> str:
         try:
@@ -2783,7 +2818,7 @@ class CompanionClient:
         api_key = self.profile.get("api_key", "").strip()
         if provider == "demo" or not api_key:
             return "[SLEEP]"
-        self._check_daily_budget()
+        self._check_daily_budget(background=True)
         trigger = "；".join(reasons) if reasons else "定期醒来"
         context_window = max(16_384, int(self.profile.get("context_window", 128_000)))
         system = self.system_prompt(trigger)
@@ -2810,15 +2845,21 @@ class CompanionClient:
             )
         history = list(history) + [{"role": "user", "content": "现在是你的自主时间，由你决定要不要做什么。"}]
         if provider == "deepseek":
-            return self.deepseek_reply(system, history, api_key)
+            return self.deepseek_reply(system, history, api_key, background=True)
         if provider == "openai":
-            return self.openai_reply(system, history, api_key)
+            return self.openai_reply(system, history, api_key, background=True)
         return "[SLEEP]"
 
-    def _check_daily_budget(self) -> None:
+    def _check_daily_budget(self, background: bool = False) -> None:
         budget = max(1, int(self.config.get("daily_token_budget", 2_000_000)))
         usage = self.store.usage_today(self.character)
-        if usage["total_tokens"] >= budget:
+        limit = background_budget_limit(budget) if background else budget
+        if usage["total_tokens"] >= limit:
+            if background and limit < budget:
+                raise RuntimeError(
+                    f"后台活动已暂停，为聊天保留今日额度（已用 {usage['total_tokens']:,}；"
+                    f"后台上限 {limit:,}；每日总上限 {budget:,}）。"
+                )
             raise RuntimeError(f"今日 API token 预算已用完（{usage['total_tokens']:,}/{budget:,}）。")
 
     def _record_result_usage(self, result: Dict, payload: Dict) -> None:
@@ -2838,7 +2879,7 @@ class CompanionClient:
         api_key = self.profile.get("api_key", "").strip()
         if not api_key:
             return {}
-        self._check_daily_budget()
+        self._check_daily_budget(background=True)
         previous = self.workspace.execute(
             "read_workspace_file", {"path": "autonomy/inner_state.json"}
         )
@@ -2948,7 +2989,7 @@ class CompanionClient:
         api_key = self.profile.get("api_key", "").strip()
         if not api_key:
             raise RuntimeError("还没有填写 DeepSeek API Key。")
-        self._check_daily_budget()
+        self._check_daily_budget(background=True)
         journal_path = "journal/journal.md"
         existing = self.workspace.execute("read_workspace_file", {"path": journal_path})
         if existing.startswith("错误："):
@@ -3038,11 +3079,13 @@ class CompanionClient:
             raise RuntimeError(written)
         return f"已写下 {journal_day} 的日记。"
 
-    def deepseek_reply(self, system: str, history: List[Dict], api_key: str) -> str:
+    def deepseek_reply(
+        self, system: str, history: List[Dict], api_key: str, background: bool = False
+    ) -> str:
         base = self.profile.get("base_url") or "https://api.deepseek.com"
         messages = [{"role": "system", "content": system}] + self._deepseek_messages(history)
         for _ in range(MAX_TOOL_ROUNDS):
-            self._check_daily_budget()
+            self._check_daily_budget(background=background)
             payload = {
                 "model": self.profile.get("model") or "deepseek-flash",
                 "messages": messages,
@@ -3092,7 +3135,9 @@ class CompanionClient:
                 messages.append({"role": "user", "content": parts})
         raise RuntimeError(f"连续工具调用已达到安全上限（{MAX_TOOL_ROUNDS} 轮），任务已停止。")
 
-    def openai_reply(self, system: str, history: List[Dict], api_key: str) -> str:
+    def openai_reply(
+        self, system: str, history: List[Dict], api_key: str, background: bool = False
+    ) -> str:
         base = self.profile.get("base_url") or "https://api.openai.com/v1"
         tool_specs = []
         for item in self.tool_schemas():
@@ -3106,7 +3151,7 @@ class CompanionClient:
             })
         inputs: List[Dict] = self._openai_messages(history)
         for _ in range(MAX_TOOL_ROUNDS):
-            self._check_daily_budget()
+            self._check_daily_budget(background=background)
             payload = {
                 "model": self.profile.get("model") or "gpt-6-luna",
                 "instructions": system,
@@ -3901,11 +3946,12 @@ class CompanionApp(tk.Tk):
             return
         profile = self.config_data["characters"]["deepseek"]
         budget = max(1, int(self.config_data.get("daily_token_budget", 2_000_000)))
+        background_limit = background_budget_limit(budget)
         if (
             not self.config_data.get("autonomy_enabled", True)
             or profile.get("provider") == "demo"
             or not profile.get("api_key", "").strip()
-            or self.store.usage_today("deepseek")["total_tokens"] >= budget
+            or self.store.usage_today("deepseek")["total_tokens"] >= background_limit
         ):
             self.desktop_autonomy_pending = False
             return
@@ -3994,6 +4040,7 @@ class CompanionApp(tk.Tk):
         self._hide_proactive_popup()
         self.desktop.enabled = False
         self.browser.stop()
+        self.phone.shutdown()
         if self.browser_control_window is not None:
             self.browser_control_window.destroy()
         if self.screen_observation_window is not None:
@@ -4205,13 +4252,14 @@ class CompanionApp(tk.Tk):
             if not self.config_data.get("autonomy_enabled", True) or self.autonomy_running or self.busy:
                 return
             budget = max(1, int(self.config_data.get("daily_token_budget", 2_000_000)))
+            background_limit = background_budget_limit(budget)
             deepseek_profile = self.config_data["characters"]["deepseek"]
             journal_day = self._daily_journal_due_day()
             if (
                 journal_day
                 and deepseek_profile.get("provider") == "deepseek"
                 and deepseek_profile.get("api_key", "").strip()
-                and self.store.usage_today("deepseek")["total_tokens"] < budget
+                and self.store.usage_today("deepseek")["total_tokens"] < background_limit
             ):
                 self.journal_attempted_days.add(journal_day)
                 self.autonomy_running = True
@@ -4223,7 +4271,7 @@ class CompanionApp(tk.Tk):
                 profile = self.config_data["characters"][character]
                 if profile.get("provider") == "demo" or not profile.get("api_key", "").strip():
                     continue
-                if self.store.usage_today(character)["total_tokens"] >= budget:
+                if self.store.usage_today(character)["total_tokens"] >= background_limit:
                     continue
                 reasons = []
                 proactive = False
@@ -4330,6 +4378,10 @@ class CompanionApp(tk.Tk):
         if provider != "demo" and not self.profile.get("api_key", "").strip():
             label = "DeepSeek" if provider == "deepseek" else "OpenAI"
             return f"○  {label} · 待配置 Key"
+        if provider != "demo":
+            budget = max(1, int(self.config_data.get("daily_token_budget", 2_000_000)))
+            if self.store.usage_today(self.active_character)["total_tokens"] >= budget:
+                return "○  " + names.get(provider, provider) + " · 今日额度已用完"
         return "●  " + names.get(provider, provider)
 
     def _load_history(self):
@@ -4528,7 +4580,19 @@ class CompanionApp(tk.Tk):
             self._background_reflection(client, "用户刚才说：" + text, reply)
         except Exception as error:
             if generation == self.reply_generation:
-                self.after(0, lambda: self._finish_reply(character, "", str(error), generation))
+                message = self._reply_error_text(str(error))
+                self.store.add_message(character, "assistant", message)
+                self.after(0, lambda: self._finish_reply(character, message, str(error), generation))
+
+    @staticmethod
+    def _reply_error_text(error: str) -> str:
+        if "今日 API token 预算已用完" in error:
+            return (
+                "不是不理你，是今天设置的 API 使用额度已经用完了。"
+                "我现在不能继续调用模型；你可以在设置里提高每日 token 上限，"
+                "或者等本地日期变到明天后自动重新开始。\n\n" + error
+            )
+        return "刚才没能完成回复。\n\n" + error
 
     def _finish_reply(self, character: str, reply: str, error: Optional[str], generation: Optional[int] = None):
         if generation is not None and generation != self.reply_generation:
@@ -4541,10 +4605,11 @@ class CompanionApp(tk.Tk):
         if error:
             self.chat.add_message(
                 "assistant",
-                f"刚才没有连上。\n\n{error}",
+                reply or self._reply_error_text(error),
                 self.profile["name"],
                 self.chat_photos[self.active_character],
             )
+            self.status_label.configure(text=self._status_text())
         else:
             self.chat.add_message("assistant", reply, self.profile["name"], self.chat_photos[self.active_character])
         self.input_box.focus_set()

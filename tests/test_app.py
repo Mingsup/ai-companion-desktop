@@ -744,10 +744,43 @@ class WorkspaceSandboxTests(unittest.TestCase):
                 text = phone._ui_text()
             self.assertIn("以截图为准", text)
 
+    def test_explicit_exit_shuts_down_only_xiaoyu_phone(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            phone = app.AndroidPhoneController(Path(temp_dir))
+            phone.serial = "emulator-5554"
+            phone.adb_path = Path(temp_dir) / "adb.exe"
+            phone.adb_path.touch()
+            with patch.object(phone, "_cached_serial_ready", return_value=True), \
+                    patch.object(app.subprocess, "run", return_value=Mock(returncode=0)) as run:
+                self.assertTrue(phone.shutdown())
+            self.assertEqual(
+                run.call_args.args[0],
+                [str(phone.adb_path), "-s", "emulator-5554", "emu", "kill"],
+            )
+            self.assertIsNone(phone.serial)
+
     def test_natural_language_desktop_handoff_intents(self):
         self.assertIs(app.CompanionApp._desktop_lease_intent("我没事，电脑给你玩吧"), True)
         self.assertIs(app.CompanionApp._desktop_lease_intent("我有事要用电脑了"), False)
         self.assertIsNone(app.CompanionApp._desktop_lease_intent("你今天想做什么？"))
+
+    def test_background_budget_reserves_capacity_for_direct_chat(self):
+        self.assertEqual(app.background_budget_limit(2_000_000), 1_800_000)
+        client = app.CompanionClient.__new__(app.CompanionClient)
+        client.config = {"daily_token_budget": 2_000_000}
+        client.character = "deepseek"
+        client.store = Mock()
+        client.store.usage_today.return_value = {"total_tokens": 1_850_000}
+        with self.assertRaisesRegex(RuntimeError, "为聊天保留今日额度"):
+            client._check_daily_budget(background=True)
+        client._check_daily_budget(background=False)
+
+    def test_budget_error_is_explained_as_a_visible_reply(self):
+        message = app.CompanionApp._reply_error_text(
+            "今日 API token 预算已用完（2,013,176/2,000,000）。"
+        )
+        self.assertIn("不是不理你", message)
+        self.assertIn("设置里提高", message)
 
 
 if __name__ == "__main__":
