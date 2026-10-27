@@ -1282,7 +1282,15 @@ class AndroidPhoneController:
             environment["ANDROID_AVD_HOME"] = str(self.avd_home)
             # Always create a real Qt window. -qt-hide-window creates no
             # restorable HWND on Windows, so a warmed phone could never be shown.
-            command = [str(self.emulator_path), "-avd", self.AVD_NAME, "-gpu", "auto", "-no-boot-anim"]
+            # The emulator's synthetic DNS forwarders can become stale after a
+            # Quick Boot restore (raw IPs still work while every hostname fails).
+            # Supplying reachable resolvers on every launch keeps Android's DNS
+            # configuration independent from that saved virtual-router state.
+            command = [
+                str(self.emulator_path), "-avd", self.AVD_NAME,
+                "-gpu", "auto", "-no-boot-anim",
+                "-dns-server", "8.8.8.8,1.1.1.1",
+            ]
             if hidden:
                 def minimize_when_created():
                     deadline = time.time() + 15

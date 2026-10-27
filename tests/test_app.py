@@ -759,6 +759,24 @@ class WorkspaceSandboxTests(unittest.TestCase):
             )
             self.assertIsNone(phone.serial)
 
+    def test_phone_launch_uses_explicit_dns_resolvers(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            phone = app.AndroidPhoneController(Path(temp_dir))
+            phone.sdk_root = Path(temp_dir)
+            phone.emulator_path = Path(temp_dir) / "emulator.exe"
+            phone.emulator_path.touch()
+            phone.adb_path = Path(temp_dir) / "adb.exe"
+            phone.adb_path.touch()
+            phone.avd_home = Path(temp_dir)
+            with patch.object(phone, "_cached_serial_ready", return_value=False), \
+                    patch.object(phone, "_find_serial", side_effect=[None, "emulator-5554"]), \
+                    patch.object(phone, "_run_adb", return_value="1"), \
+                    patch.object(app.subprocess, "Popen", return_value=Mock()) as popen:
+                phone.start(wait_seconds=1, hidden=False)
+            command = popen.call_args.args[0]
+            self.assertIn("-dns-server", command)
+            self.assertEqual(command[command.index("-dns-server") + 1], "8.8.8.8,1.1.1.1")
+
     def test_natural_language_desktop_handoff_intents(self):
         self.assertIs(app.CompanionApp._desktop_lease_intent("我没事，电脑给你玩吧"), True)
         self.assertIs(app.CompanionApp._desktop_lease_intent("我有事要用电脑了"), False)
